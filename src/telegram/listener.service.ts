@@ -30,33 +30,33 @@ export class ListenerService implements OnApplicationBootstrap, OnApplicationShu
       .filter(Boolean);
 
     if (!apiId || !apiHash || !session) {
-      this.log.error('TG_API_ID, TG_API_HASH and TG_SESSION are required. Run `npm run login` first.');
-      return;
+      throw new Error('TG_API_ID, TG_API_HASH and TG_SESSION are required. Run `npm run login` first.');
     }
     if (channels.length === 0) {
-      this.log.error('SOURCE_CHANNELS is empty.');
-      return;
+      throw new Error('SOURCE_CHANNELS is empty.');
     }
 
     this.client = new TelegramClient(new StringSession(session), apiId, apiHash, { connectionRetries: 10 });
     this.client.setLogLevel('warn' as never);
     await this.client.connect();
     if (!(await this.client.checkAuthorization())) {
-      this.log.error('Telegram session is not authorized. Run `npm run login` again.');
-      return;
+      throw new Error('Telegram session is not authorized. Run `npm run login` again.');
     }
 
     // Telegram only pushes updates for channels the account has joined.
+    const joined: string[] = [];
     for (const ch of channels) {
       try {
         await this.client.invoke(new Api.channels.JoinChannel({ channel: ch }));
+        joined.push(ch);
       } catch (e) {
         this.log.warn(`Could not join @${ch}: ${(e as Error).message}`);
       }
     }
+    if (joined.length === 0) throw new Error('Could not join any of SOURCE_CHANNELS. Check the usernames.');
 
-    this.client.addEventHandler((e: NewMessageEvent) => void this.onMessage(e), new NewMessage({ chats: channels }));
-    this.log.log(`Listening to ${channels.map((c) => '@' + c).join(', ')}`);
+    this.client.addEventHandler((e: NewMessageEvent) => void this.onMessage(e), new NewMessage({ chats: joined }));
+    this.log.log(`Listening to ${joined.map((c) => '@' + c).join(', ')}`);
   }
 
   async onApplicationShutdown() {

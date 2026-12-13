@@ -34,28 +34,36 @@ export class RelayService {
     const converted = await this.links.convertAll([post.text, ...post.extraUrls].join('\n'));
     if (converted.length === 0) return 'no-links';
 
-    const fresh = converted.filter((c) => !this.seen.isSeen(`${c.domain}:${c.asin}`));
-    if (fresh.length === 0) {
+    // The same product can appear twice in one post (e.g. text link + button).
+    const byKey = new Map(converted.map((c) => [`${c.domain}:${c.asin}`, c]));
+    const freshKeys = this.seen.claim([...byKey.keys()]);
+    if (freshKeys.length === 0) {
       this.log.debug(`Duplicate from ${post.source}: ${converted.map((c) => c.asin).join(', ')}`);
       return 'duplicate';
     }
+    const fresh = freshKeys.map((k) => byKey.get(k)!);
 
-    const [caption, photo] = await Promise.all([
-      this.captions.write(post.text),
-      post.getPhoto?.().catch(() => undefined),
-    ]);
+    try {
+      const [caption, photo] = await Promise.all([
+        this.captions.write(post.text),
+        post.getPhoto?.().catch(() => undefined),
+      ]);
 
-    await this.publisher.publish({
-      caption,
-      photo,
-      disclosure: this.disclosure,
-      links: fresh.map((c, i) => ({
-        label: fresh.length > 1 ? `לרכישה באמזון (${i + 1})` : 'לרכישה באמזון',
-        url: c.affiliate,
-      })),
-    });
+      await this.publisher.publish({
+        caption,
+        photo,
+        disclosure: this.disclosure,
+        links: fresh.map((c, i) => ({
+          label: fresh.length > 1 ? `לרכישה באמזון (${i + 1})` : 'לרכישה באמזון',
+          url: c.affiliate,
+        })),
+      });
+    } catch (e) {
+      this.seen.release(freshKeys);
+      throw e;
+    }
 
-    for (const c of fresh) await this.seen.mark(`${c.domain}:${c.asin}`);
+    await this.seen.markAll(freshKeys);
     this.log.log(`Posted ${fresh.map((c) => `${c.domain}/${c.asin}`).join(', ')} (from ${post.source})`);
     return 'posted';
   }
