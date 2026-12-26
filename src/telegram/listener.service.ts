@@ -6,15 +6,35 @@ import { StringSession } from 'telegram/sessions';
 import { NewMessage, NewMessageEvent } from 'telegram/events';
 import { RelayService } from '../relay/relay.service';
 
+const DEFAULT_POLL_INTERVAL_MS = 60_000;
+const MIN_POLL_INTERVAL_MS = 10_000;
+const POLL_BATCH = 100;
+
+/** A channel being watched, and how far we have read it. */
+export interface Source {
+  chat: Api.TypeChat;
+  label: string;
+  /** Every post up to this id is handled. Undefined until the first successful check. */
+  lastId?: number;
+  /** Posts newer than `lastId` that Telegram already pushed to us. */
+  pushed: Set<number>;
+}
+
 /**
  * Logs in as your separate Telegram user account (bots can't read other
  * people's channels) and forwards every new post in the source channels to
  * the relay pipeline.
+ *
+ * Telegram does not reliably push channel posts to API sessions, so the
+ * channels are also checked for new posts every POLL_INTERVAL_MS.
  */
 @Injectable()
 export class ListenerService implements OnApplicationBootstrap, OnApplicationShutdown {
   private readonly log = new Logger(ListenerService.name);
   private client?: TelegramClient;
+  private readonly sources = new Map<string, Source>();
+  private pollTimer?: NodeJS.Timeout;
+  private stopped = false;
 
   constructor(
     private readonly config: ConfigService,
@@ -68,12 +88,60 @@ export class ListenerService implements OnApplicationBootstrap, OnApplicationShu
       return;
     }
 
+    for (const chat of chats) {
+      this.sources.set(utils.getPeerId(chat), { chat, label: ListenerService.label(chat), pushed: new Set() });
+    }
+
     this.client.addEventHandler(
-      (e: NewMessageEvent) => void this.onMessage(e),
+      (e: NewMessageEvent) => void this.onPush(e),
       // gramJS calls toString() on each filter entry, so pass marked ids (-100...), not objects.
-      new NewMessage({ chats: chats.map((c) => utils.getPeerId(c)) }),
+      new NewMessage({ chats: [...this.sources.keys()] }),
     );
-    this.log.log(`Listening to ${chats.map(ListenerService.label).join(', ')}`);
+    const interval = ListenerService.pollInterval(this.config.get<string>('POLL_INTERVAL_MS'));
+    this.log.log(
+      `Listening to ${[...this.sources.values()].map((s) => s.label).join(', ')}, checking every ${interval / 1000} s`,
+    );
+    await this.pollLoop(interval);
+  }
+
+  static pollInterval(raw?: string): number {
+    const ms = Number(raw?.trim() || DEFAULT_POLL_INTERVAL_MS);
+    return Number.isFinite(ms) ? Math.max(MIN_POLL_INTERVAL_MS, ms) : DEFAULT_POLL_INTERVAL_MS;
+  }
+
+  /** Checks every source, then schedules the next round (rounds never overlap). */
+  private async pollLoop(interval: number): Promise<void> {
+    for (const source of this.sources.values()) {
+      if (this.stopped) return;
+      try {
+        await this.checkSource(source);
+      } catch (e) {
+        this.log.warn(`Could not check ${source.label}: ${(e as Error).message}`);
+      }
+    }
+    if (!this.stopped) this.pollTimer = setTimeout(() => void this.pollLoop(interval), interval);
+  }
+
+  /** Relays the posts added since the last check. The first check only notes where the channel is now. */
+  async checkSource(source: Source): Promise<void> {
+    if (source.lastId === undefined) {
+      const [latest] = await this.client!.getMessages(source.chat, { limit: 1 });
+      source.lastId = latest?.id ?? 0;
+      return;
+    }
+    // Oldest first, so a burst larger than one batch continues in the next check.
+    const messages = await this.client!.getMessages(source.chat, {
+      minId: source.lastId,
+      limit: POLL_BATCH,
+      reverse: true,
+    });
+    for (const msg of messages) {
+      if (this.stopped) return;
+      if (msg.id <= source.lastId) continue;
+      source.lastId = msg.id; // before the await, so a late push of the same post is ignored
+      if (source.pushed.delete(msg.id)) continue;
+      await this.relayMessage(source, msg, 'check');
+    }
   }
 
   /** A SOURCE_CHANNELS entry: public username, private invite link, or numeric channel id. */
@@ -112,15 +180,27 @@ export class ListenerService implements OnApplicationBootstrap, OnApplicationShu
   }
 
   async onApplicationShutdown() {
+    this.stopped = true;
+    clearTimeout(this.pollTimer);
     await this.client?.disconnect();
   }
 
-  private async onMessage(event: NewMessageEvent) {
-    const msg = event.message;
+  private async onPush(event: NewMessageEvent) {
+    const source = this.sources.get(String(event.chatId));
+    if (source) await this.handlePush(source, event.message);
+  }
+
+  /** A post pushed by Telegram; ignored if a check already handled it. */
+  async handlePush(source: Source, msg: Api.Message): Promise<void> {
+    if (msg.id <= (source.lastId ?? 0) || source.pushed.has(msg.id)) return;
+    source.pushed.add(msg.id);
+    await this.relayMessage(source, msg, 'push');
+  }
+
+  private async relayMessage(source: Source, msg: Api.Message, via: 'push' | 'check') {
     try {
-      const chat = (await msg.getChat()) as { username?: string; title?: string } | undefined;
       const result = await this.relay.handle({
-        source: chat?.username ? '@' + chat.username : chat?.title ?? 'unknown',
+        source: source.label,
         text: msg.message ?? '',
         extraUrls: ListenerService.hiddenUrls(msg),
         getPhoto: msg.photo
@@ -130,9 +210,9 @@ export class ListenerService implements OnApplicationBootstrap, OnApplicationShu
             }
           : undefined,
       });
-      if (result !== 'no-links') this.log.debug(`Message ${msg.id}: ${result}`);
+      if (result !== 'no-links') this.log.debug(`${source.label} message ${msg.id} (${via}): ${result}`);
     } catch (e) {
-      this.log.error(`Failed to relay message ${msg.id}: ${(e as Error).message}`);
+      this.log.error(`Failed to relay ${source.label} message ${msg.id}: ${(e as Error).message}`);
     }
   }
 
