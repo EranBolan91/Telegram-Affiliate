@@ -1,4 +1,5 @@
-import { ListenerService } from './listener.service';
+import { Logger } from '@nestjs/common';
+import { ListenerService, Source } from './listener.service';
 
 describe('ListenerService.parseSource', () => {
   it('reads usernames with or without @ and t.me/', () => {
@@ -15,5 +16,76 @@ describe('ListenerService.parseSource', () => {
   it('reads channel ids with or without the -100 prefix', () => {
     expect(ListenerService.parseSource('2004442560')).toEqual({ kind: 'id', id: '-1002004442560' });
     expect(ListenerService.parseSource('-1002004442560')).toEqual({ kind: 'id', id: '-1002004442560' });
+  });
+});
+
+describe('ListenerService channel check', () => {
+  const msg = (id: number) => ({ id, message: `post ${id}`, entities: [] }) as never;
+
+  function setup(channel: number[]) {
+    const handle = jest.fn().mockResolvedValue('posted');
+    const service = new ListenerService({ get: () => undefined } as never, { handle } as never);
+    const getMessages = jest.fn(async (_chat: unknown, o: { limit: number; minId?: number }) =>
+      o.minId === undefined ? channel.slice(-1).map(msg) : channel.filter((id) => id > o.minId!).slice(0, o.limit).map(msg),
+    );
+    Object.assign(service, { client: { getMessages } });
+    const source: Source = { chat: {} as never, label: '@deals', pushed: new Set() };
+    const relayed = () => handle.mock.calls.map(([post]) => post.text);
+    return { service, source, channel, handle, getMessages, relayed };
+  }
+
+  beforeEach(() => {
+    jest.spyOn(Logger.prototype, 'error').mockImplementation();
+    jest.spyOn(Logger.prototype, 'debug').mockImplementation();
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('does not relay old posts at startup, then relays new ones in order', async () => {
+    const t = setup([1, 2, 3]);
+    await t.service.checkSource(t.source);
+    expect(t.relayed()).toEqual([]);
+    t.channel.push(4, 5);
+    await t.service.checkSource(t.source);
+    await t.service.checkSource(t.source);
+    expect(t.relayed()).toEqual(['post 4', 'post 5']);
+  });
+
+  it('relays a post once when it is both pushed and found by a check', async () => {
+    const t = setup([1]);
+    await t.service.checkSource(t.source);
+    t.channel.push(2, 3);
+    await t.service.handlePush(t.source, msg(3)); // push first; post 2 was never pushed
+    await t.service.checkSource(t.source);
+    await t.service.handlePush(t.source, msg(2)); // late push
+    expect(t.relayed()).toEqual(['post 3', 'post 2']);
+    expect(t.source.pushed.size).toBe(0);
+  });
+
+  it('catches up over several checks after a large burst', async () => {
+    const t = setup([1]);
+    await t.service.checkSource(t.source);
+    for (let id = 2; id <= 151; id++) t.channel.push(id);
+    await t.service.checkSource(t.source);
+    await t.service.checkSource(t.source);
+    expect(t.handle).toHaveBeenCalledTimes(150);
+  });
+
+  it('retries from the same place when Telegram fails, and one bad post does not stop the rest', async () => {
+    const t = setup([1]);
+    await t.service.checkSource(t.source);
+    t.channel.push(2, 3);
+    t.getMessages.mockRejectedValueOnce(new Error('timeout'));
+    await expect(t.service.checkSource(t.source)).rejects.toThrow('timeout');
+    t.handle.mockRejectedValueOnce(new Error('bad post'));
+    await t.service.checkSource(t.source);
+    expect(t.relayed()).toEqual(['post 2', 'post 3']);
+  });
+
+  it('reads the interval setting safely', () => {
+    expect(ListenerService.pollInterval(undefined)).toBe(60_000);
+    expect(ListenerService.pollInterval('')).toBe(60_000);
+    expect(ListenerService.pollInterval('abc')).toBe(60_000);
+    expect(ListenerService.pollInterval('5')).toBe(10_000);
+    expect(ListenerService.pollInterval('120000')).toBe(120_000);
   });
 });
