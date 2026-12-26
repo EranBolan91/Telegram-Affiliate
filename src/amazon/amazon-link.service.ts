@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 
 /** Short-link hosts that redirect to an Amazon product page. */
-const SHORT_HOSTS = ['amzn.to', 'amzn.eu', 'amzn.asia', 'a.co', 'amzlink.to'];
+const SHORT_HOSTS = ['link.amazon', 'amzn.to', 'amzn.eu', 'amzn.asia', 'a.co', 'amzlink.to'];
 
 /** Finds http(s) URLs in free text. */
 const URL_RE = /https?:\/\/[^\s<>()"']+/gi;
@@ -93,7 +93,7 @@ export class AmazonLinkService {
     };
   }
 
-  /** Expands (if needed) and converts every Amazon link in the text. */
+  /** Expands (if needed) and converts every Amazon link in the text, one per product. */
   async convertAll(text: string): Promise<ConvertedLink[]> {
     const out: ConvertedLink[] = [];
     for (const raw of this.extractUrls(text)) {
@@ -107,7 +107,9 @@ export class AmazonLinkService {
         }
       }
       const converted = this.toAffiliate(url);
-      if (converted) out.push({ ...converted, original: raw });
+      if (!converted) continue;
+      const repeated = out.some((c) => c.domain === converted.domain && c.asin === converted.asin);
+      if (!repeated) out.push({ ...converted, original: raw });
     }
     return out;
   }

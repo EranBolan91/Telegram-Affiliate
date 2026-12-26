@@ -23,6 +23,7 @@ describe('AmazonLinkService', () => {
   it('recognises short links', () => {
     expect(svc.isShortLink('https://amzn.to/3xyz')).toBe(true);
     expect(svc.isShortLink('https://a.co/d/abc')).toBe(true);
+    expect(svc.isShortLink('https://link.amazon/B012UwUcL')).toBe(true);
     expect(svc.isShortLink('https://www.amazon.com/dp/B0ABCDEF12')).toBe(false);
   });
 
@@ -60,5 +61,15 @@ describe('AmazonLinkService', () => {
       },
     ]);
     spy.mockRestore();
+  });
+
+  it('convertAll returns a product once even when it is linked twice', async () => {
+    const res = await svc.convertAll(
+      'https://www.amazon.com/dp/B0ABCDEF12?th=1 https://www.amazon.com/gp/product/B0ABCDEF12 https://www.amazon.de/dp/B0ABCDEF12',
+    );
+    expect(res.map((c) => c.affiliate)).toEqual([
+      'https://www.amazon.com/dp/B0ABCDEF12?tag=me-20',
+      'https://www.amazon.de/dp/B0ABCDEF12?tag=me-21',
+    ]);
   });
 });
