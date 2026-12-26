@@ -15,7 +15,7 @@ function setup() {
   jest.spyOn(seen, 'mark').mockImplementation(async (k: string) => {
     (seen as unknown as { seen: Map<string, number> }).seen.set(k, Date.now());
   });
-  return { relay: new RelayService(links, captions, publisher, seen, config), published };
+  return { relay: new RelayService(links, captions, publisher, seen, config), published, publisher };
 }
 
 describe('RelayService', () => {
@@ -38,6 +38,27 @@ describe('RelayService', () => {
     expect(published[0].caption).toBe('Headphones 50% off!');
     expect(published[0].links[0].url).toBe('https://www.amazon.com/dp/B0ABCDEF12?tag=me-20');
     expect(published[0].disclosure).toBe('#ad');
+  });
+
+  it('posts a deal once when two channels send it at the same time', async () => {
+    const { relay, published } = setup();
+    const post = { source: '@a', text: 'Deal https://www.amazon.com/dp/B0RACE0001', extraUrls: [] };
+    const results = await Promise.all([relay.handle(post), relay.handle({ ...post, source: '@b' })]);
+    expect(results.sort()).toEqual(['duplicate', 'posted']);
+    expect(published).toHaveLength(1);
+  });
+
+  it('does not mark a deal as seen when publishing fails, so a later copy can post', async () => {
+    const { relay, published, publisher } = setup();
+    const post = { source: '@a', text: 'Deal https://www.amazon.com/dp/B0FAIL0001', extraUrls: [] };
+    const realPublish = publisher.publish;
+    publisher.publish = async () => {
+      throw new Error('Telegram down');
+    };
+    await expect(relay.handle(post)).rejects.toThrow('Telegram down');
+    publisher.publish = realPublish;
+    expect(await relay.handle({ ...post, source: '@b' })).toBe('posted');
+    expect(published).toHaveLength(1);
   });
 
   it('finds links hidden behind buttons', async () => {

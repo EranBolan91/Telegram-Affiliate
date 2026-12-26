@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnApplicationBootstrap, OnApplicationShutdown } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Api, TelegramClient } from 'telegram';
+import bigInt from 'big-integer';
+import { Api, TelegramClient, utils } from 'telegram';
 import { StringSession } from 'telegram/sessions';
 import { NewMessage, NewMessageEvent } from 'telegram/events';
 import { RelayService } from '../relay/relay.service';
@@ -26,7 +27,7 @@ export class ListenerService implements OnApplicationBootstrap, OnApplicationShu
     const session = this.config.get<string>('TG_SESSION') ?? '';
     const channels = (this.config.get<string>('SOURCE_CHANNELS') ?? '')
       .split(',')
-      .map((c) => c.trim().replace(/^@/, ''))
+      .map((c) => c.trim())
       .filter(Boolean);
 
     if (!apiId || !apiHash || !session) {
@@ -47,16 +48,67 @@ export class ListenerService implements OnApplicationBootstrap, OnApplicationShu
     }
 
     // Telegram only pushes updates for channels the account has joined.
+    // Numeric ids can only be looked up among chats the account is already in.
+    if (channels.some((c) => ListenerService.parseSource(c).kind === 'id')) await this.client.getDialogs({});
+
+    const chats: Api.TypeChat[] = [];
     for (const ch of channels) {
       try {
-        await this.client.invoke(new Api.channels.JoinChannel({ channel: ch }));
+        chats.push(await this.resolveSource(this.client, ListenerService.parseSource(ch)));
       } catch (e) {
-        this.log.warn(`Could not join @${ch}: ${(e as Error).message}`);
+        const hint =
+          ListenerService.parseSource(ch).kind === 'id'
+            ? ' (join it with the listening account first, or use its invite link t.me/+...)'
+            : '';
+        this.log.warn(`Could not add source ${ch}: ${(e as Error).message}${hint}`);
       }
     }
+    if (chats.length === 0) {
+      this.log.error('None of SOURCE_CHANNELS could be added.');
+      return;
+    }
 
-    this.client.addEventHandler((e: NewMessageEvent) => void this.onMessage(e), new NewMessage({ chats: channels }));
-    this.log.log(`Listening to ${channels.map((c) => '@' + c).join(', ')}`);
+    this.client.addEventHandler(
+      (e: NewMessageEvent) => void this.onMessage(e),
+      // gramJS calls toString() on each filter entry, so pass marked ids (-100...), not objects.
+      new NewMessage({ chats: chats.map((c) => utils.getPeerId(c)) }),
+    );
+    this.log.log(`Listening to ${chats.map(ListenerService.label).join(', ')}`);
+  }
+
+  /** A SOURCE_CHANNELS entry: public username, private invite link, or numeric channel id. */
+  static parseSource(
+    entry: string,
+  ): { kind: 'username'; username: string } | { kind: 'invite'; hash: string } | { kind: 'id'; id: string } {
+    const invite = entry.match(/t\.me\/(?:\+|joinchat\/)([\w-]+)/);
+    if (invite) return { kind: 'invite', hash: invite[1] };
+    if (/^-?\d+$/.test(entry)) return { kind: 'id', id: entry.startsWith('-') ? entry : `-100${entry}` };
+    return { kind: 'username', username: entry.replace(/^(?:https?:\/\/)?t\.me\//, '').replace(/^@/, '') };
+  }
+
+  /** Joins the source if needed and returns the chat. */
+  private async resolveSource(
+    client: TelegramClient,
+    src: ReturnType<typeof ListenerService.parseSource>,
+  ): Promise<Api.TypeChat> {
+    if (src.kind === 'invite') {
+      const info = await client.invoke(new Api.messages.CheckChatInvite({ hash: src.hash }));
+      if (info instanceof Api.ChatInviteAlready) return info.chat;
+      const updates = await client.invoke(new Api.messages.ImportChatInvite({ hash: src.hash }));
+      const chat = 'chats' in updates ? updates.chats[0] : undefined;
+      if (!chat) throw new Error('joined, but Telegram returned no chat');
+      return chat;
+    }
+    if (src.kind === 'id') {
+      return (await client.getEntity(bigInt(src.id))) as Api.TypeChat;
+    }
+    await client.invoke(new Api.channels.JoinChannel({ channel: src.username }));
+    return (await client.getEntity(src.username)) as Api.TypeChat;
+  }
+
+  private static label(chat: Api.TypeChat): string {
+    if ('username' in chat && chat.username) return '@' + chat.username;
+    return 'title' in chat ? `"${chat.title}"` : String(chat.id);
   }
 
   async onApplicationShutdown() {

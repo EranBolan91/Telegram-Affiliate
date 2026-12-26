@@ -19,6 +19,8 @@ export interface IncomingPost {
 export class RelayService {
   private readonly log = new Logger(RelayService.name);
   private readonly disclosure: string;
+  /** Products being captioned/published right now (store:ASIN). */
+  private readonly inFlight = new Set<string>();
 
   constructor(
     private readonly links: AmazonLinkService,
@@ -34,28 +36,38 @@ export class RelayService {
     const converted = await this.links.convertAll([post.text, ...post.extraUrls].join('\n'));
     if (converted.length === 0) return 'no-links';
 
-    const fresh = converted.filter((c) => !this.seen.isSeen(`${c.domain}:${c.asin}`));
+    // Check and reserve with no `await` in between: the same deal often arrives
+    // from several channels within seconds, and only one copy may get through.
+    const key = (c: { domain: string; asin: string }) => `${c.domain}:${c.asin}`;
+    const fresh = converted.filter((c) => !this.seen.isSeen(key(c)) && !this.inFlight.has(key(c)));
     if (fresh.length === 0) {
       this.log.debug(`Duplicate from ${post.source}: ${converted.map((c) => c.asin).join(', ')}`);
       return 'duplicate';
     }
+    for (const c of fresh) this.inFlight.add(key(c));
 
-    const [caption, photo] = await Promise.all([
-      this.captions.write(post.text),
-      post.getPhoto?.().catch(() => undefined),
-    ]);
+    try {
+      const [caption, photo] = await Promise.all([
+        this.captions.write(post.text),
+        post.getPhoto?.().catch(() => undefined),
+      ]);
 
-    await this.publisher.publish({
-      caption,
-      photo,
-      disclosure: this.disclosure,
-      links: fresh.map((c, i) => ({
-        label: fresh.length > 1 ? `לרכישה באמזון (${i + 1})` : 'לרכישה באמזון',
-        url: c.affiliate,
-      })),
-    });
+      await this.publisher.publish({
+        caption,
+        photo,
+        disclosure: this.disclosure,
+        links: fresh.map((c, i) => ({
+          label: fresh.length > 1 ? `לרכישה באמזון (${i + 1})` : 'לרכישה באמזון',
+          url: c.affiliate,
+        })),
+      });
 
-    for (const c of fresh) await this.seen.mark(`${c.domain}:${c.asin}`);
+      for (const c of fresh) await this.seen.mark(key(c));
+    } finally {
+      // On failure the deal is not marked seen, so a later copy can still post it.
+      for (const c of fresh) this.inFlight.delete(key(c));
+    }
+
     this.log.log(`Posted ${fresh.map((c) => `${c.domain}/${c.asin}`).join(', ')} (from ${post.source})`);
     return 'posted';
   }
