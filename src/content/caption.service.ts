@@ -15,12 +15,32 @@ export class CaptionService {
   private readonly client?: Anthropic;
   private readonly model: string;
   private readonly language: string;
+  private readonly removeLines: string[];
 
   constructor(config: ConfigService) {
     const key = config.get<string>('ANTHROPIC_API_KEY');
     if (key) this.client = new Anthropic({ apiKey: key });
     this.model = config.get<string>('AI_MODEL') || 'claude-haiku-5-5';
     this.language = config.get<string>('CAPTION_LANGUAGE') || 'Hebrew';
+    this.removeLines = CaptionService.parsePhrases(config.get<string>('REMOVE_LINES') ?? '');
+  }
+
+  /** REMOVE_LINES: phrases separated by |. */
+  static parsePhrases(raw: string): string[] {
+    return raw.split('|').map(CaptionService.normalize).filter(Boolean);
+  }
+
+  /** Drops every line containing one of the phrases (the source channel's own ads). */
+  static dropLines(text: string, phrases: string[]): string {
+    if (phrases.length === 0) return text;
+    return text
+      .split('\n')
+      .filter((line) => !phrases.some((p) => CaptionService.normalize(line).includes(p)))
+      .join('\n');
+  }
+
+  private static normalize(s: string): string {
+    return s.replace(/\s+/g, ' ').trim().toLowerCase();
   }
 
   static stripLinks(text: string): string {
@@ -28,7 +48,7 @@ export class CaptionService {
   }
 
   async write(sourceText: string): Promise<string> {
-    const clean = CaptionService.stripLinks(sourceText);
+    const clean = CaptionService.stripLinks(CaptionService.dropLines(sourceText, this.removeLines));
     if (!this.client) return clean;
     try {
       const res = await this.client.messages.create({
