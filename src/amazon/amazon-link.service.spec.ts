@@ -72,4 +72,39 @@ describe('AmazonLinkService', () => {
       'https://www.amazon.de/dp/B0ABCDEF12?tag=me-21',
     ]);
   });
+
+  it('recognises deal pages, but not the rest of the deal site', () => {
+    expect(svc.isDealPage('https://www.buywithus.org/104415/')).toBe(true);
+    expect(svc.isDealPage('https://buywithus.org/104312')).toBe(true);
+    expect(svc.isDealPage('https://www.buywithus.org/dealstore/amazon/')).toBe(false);
+    expect(svc.isDealPage('https://example.com/104415/')).toBe(false);
+  });
+
+  describe('deal pages', () => {
+    const page = (body: string, status = 200) =>
+      jest.spyOn(global, 'fetch').mockResolvedValue(new Response(body, { status }));
+    afterEach(() => jest.restoreAllMocks());
+
+    it('convertAll takes the Amazon product from the page', async () => {
+      page(`<a href="https://www.buywithus.org/dealstore/amazon/">store</a>
+        <a href="https://www.amazon.com/dp/B0ABCDEF12?th=1&#038;tag=bye08-20">buy</a>
+        <a href='https://www.amazon.com/dp/B0ABCDEF12?tag=bye08-20'>buy</a>`);
+      const res = await svc.convertAll('Deal https://www.buywithus.org/104415/');
+      expect(res.map((c) => c.affiliate)).toEqual(['https://www.amazon.com/dp/B0ABCDEF12?tag=me-20']);
+    });
+
+    it('convertAll expands short links found on the page', async () => {
+      page('<a href="https://link.amazon/B0i30GMe9">buy</a>');
+      jest.spyOn(svc, 'expand').mockResolvedValue('https://www.amazon.com/dp/B0ZZZZZZZ1?tag=x-20');
+      const res = await svc.convertAll('https://www.buywithus.org/104098/');
+      expect(res.map((c) => c.affiliate)).toEqual(['https://www.amazon.com/dp/B0ZZZZZZZ1?tag=me-20']);
+    });
+
+    it('finds nothing on pages for other stores or pages that fail', async () => {
+      page('<a href="https://s.click.aliexpress.com/e/_c3YVN1eu">buy</a>');
+      expect(await svc.convertAll('https://www.buywithus.org/87956/')).toEqual([]);
+      page('<a href="https://www.amazon.com/dp/B0ABCDEF12">buy</a>', 503);
+      expect(await svc.convertAll('https://www.buywithus.org/87956/')).toEqual([]);
+    });
+  });
 });
