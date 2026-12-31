@@ -17,8 +17,10 @@ export interface IncomingPost {
 /** The pipeline: find Amazon links -> convert -> dedupe -> caption -> publish. */
 @Injectable()
 export class RelayService {
-  private readonly log = new Logger(RelayService.name);
+  private readonly log: Logger;
   private readonly disclosure: string;
+  private readonly adLabel: string;
+  private readonly buyLabel: string;
   /** Products being captioned/published right now (store:ASIN). */
   private readonly inFlight = new Set<string>();
 
@@ -29,7 +31,11 @@ export class RelayService {
     private readonly seen: SeenStore,
     config: ConfigService,
   ) {
+    const group = config.get<string>('GROUP_NAME');
+    this.log = new Logger(group ? `${RelayService.name} ${group}` : RelayService.name);
     this.disclosure = config.get<string>('DISCLOSURE') ?? '';
+    this.adLabel = config.get<string>('AD_LABEL') ?? '';
+    this.buyLabel = config.get<string>('BUY_LABEL') || 'לרכישה באמזון';
   }
 
   async handle(post: IncomingPost): Promise<'posted' | 'no-links' | 'duplicate'> {
@@ -55,9 +61,10 @@ export class RelayService {
       await this.publisher.publish({
         caption,
         photo,
+        adLabel: this.adLabel,
         disclosure: this.disclosure,
         links: fresh.map((c, i) => ({
-          label: fresh.length > 1 ? `לרכישה באמזון (${i + 1})` : 'לרכישה באמזון',
+          label: fresh.length > 1 ? `${this.buyLabel} (${i + 1})` : this.buyLabel,
           url: c.affiliate,
         })),
       });

@@ -1,9 +1,10 @@
-import { Injectable, Logger, OnApplicationBootstrap, OnApplicationShutdown } from '@nestjs/common';
+import { Inject, Injectable, Logger, OnApplicationBootstrap, OnApplicationShutdown } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import bigInt from 'big-integer';
 import { Api, TelegramClient, utils } from 'telegram';
 import { StringSession } from 'telegram/sessions';
 import { NewMessage, NewMessageEvent } from 'telegram/events';
+import { EXTRA_GROUPS, Group } from '../groups/group';
 import { RelayService } from '../relay/relay.service';
 
 const DEFAULT_POLL_INTERVAL_MS = 60_000;
@@ -18,6 +19,8 @@ export interface Source {
   lastId?: number;
   /** Posts newer than `lastId` that Telegram already pushed to us. */
   pushed: Set<number>;
+  /** The group this channel feeds; the main group when missing. */
+  relay?: RelayService;
 }
 
 /**
@@ -27,28 +30,28 @@ export interface Source {
  *
  * Telegram does not reliably push channel posts to API sessions, so the
  * channels are also checked for new posts every POLL_INTERVAL_MS.
+ *
+ * Each group is watched on its own, so a slow or failing group does not hold up
+ * another, and a channel that feeds two groups is handled once for each.
  */
 @Injectable()
 export class ListenerService implements OnApplicationBootstrap, OnApplicationShutdown {
   private readonly log = new Logger(ListenerService.name);
   private client?: TelegramClient;
-  private readonly sources = new Map<string, Source>();
-  private pollTimer?: NodeJS.Timeout;
+  private readonly pollTimers = new Map<Map<string, Source>, NodeJS.Timeout>();
   private stopped = false;
 
   constructor(
     private readonly config: ConfigService,
     private readonly relay: RelayService,
+    @Inject(EXTRA_GROUPS) private readonly extraGroups: Group[] = [],
   ) {}
 
   async onApplicationBootstrap() {
     const apiId = Number(this.config.get('TG_API_ID'));
     const apiHash = this.config.get<string>('TG_API_HASH') ?? '';
     const session = this.config.get<string>('TG_SESSION') ?? '';
-    const channels = (this.config.get<string>('SOURCE_CHANNELS') ?? '')
-      .split(',')
-      .map((c) => c.trim())
-      .filter(Boolean);
+    const channels = ListenerService.parseChannels(this.config.get<string>('SOURCE_CHANNELS'));
 
     if (!apiId || !apiHash || !session) {
       throw new Error('TG_API_ID, TG_API_HASH and TG_SESSION are required. Run `npm run login` first.');
@@ -64,14 +67,33 @@ export class ListenerService implements OnApplicationBootstrap, OnApplicationShu
       throw new Error('Telegram session is not authorized. Run `npm run login` again.');
     }
 
+    await this.watch(this.client, channels, this.relay);
+    for (const group of this.extraGroups) {
+      try {
+        await this.watch(this.client, group.channels, group.relay, group.name);
+      } catch (e) {
+        this.log.error(`The ${group.name} group is off: ${(e as Error).message}`);
+      }
+    }
+  }
+
+  static parseChannels(raw?: string): string[] {
+    return (raw ?? '')
+      .split(',')
+      .map((c) => c.trim())
+      .filter(Boolean);
+  }
+
+  /** Joins a group's channels and starts relaying their new posts to it. */
+  private async watch(client: TelegramClient, channels: string[], relay: RelayService, name?: string) {
     // Telegram only pushes updates for channels the account has joined.
     // Numeric ids can only be looked up among chats the account is already in.
-    if (channels.some((c) => ListenerService.parseSource(c).kind === 'id')) await this.client.getDialogs({});
+    if (channels.some((c) => ListenerService.parseSource(c).kind === 'id')) await client.getDialogs({});
 
     const chats: Api.TypeChat[] = [];
     for (const ch of channels) {
       try {
-        chats.push(await this.resolveSource(this.client, ListenerService.parseSource(ch)));
+        chats.push(await this.resolveSource(client, ListenerService.parseSource(ch)));
       } catch (e) {
         const hint =
           ListenerService.parseSource(ch).kind === 'id'
@@ -81,23 +103,24 @@ export class ListenerService implements OnApplicationBootstrap, OnApplicationShu
       }
     }
     if (chats.length === 0) {
-      throw new Error('None of SOURCE_CHANNELS could be added.');
+      throw new Error(`None of ${name ? `its source channels` : 'SOURCE_CHANNELS'} could be added.`);
     }
 
+    const sources = new Map<string, Source>();
     for (const chat of chats) {
-      this.sources.set(utils.getPeerId(chat), { chat, label: ListenerService.label(chat), pushed: new Set() });
+      sources.set(utils.getPeerId(chat), { chat, label: ListenerService.label(chat), pushed: new Set(), relay });
     }
 
-    this.client.addEventHandler(
-      (e: NewMessageEvent) => void this.onPush(e),
+    client.addEventHandler(
+      (e: NewMessageEvent) => void this.onPush(sources, e),
       // gramJS calls toString() on each filter entry, so pass marked ids (-100...), not objects.
-      new NewMessage({ chats: [...this.sources.keys()] }),
+      new NewMessage({ chats: [...sources.keys()] }),
     );
     const interval = ListenerService.pollInterval(this.config.get<string>('POLL_INTERVAL_MS'));
     this.log.log(
-      `Listening to ${[...this.sources.values()].map((s) => s.label).join(', ')}, checking every ${interval / 1000} s`,
+      `${name ? `${name}: listening` : 'Listening'} to ${[...sources.values()].map((s) => s.label).join(', ')}, checking every ${interval / 1000} s`,
     );
-    await this.pollLoop(interval);
+    await this.pollLoop(sources, interval);
   }
 
   static pollInterval(raw?: string): number {
@@ -105,9 +128,9 @@ export class ListenerService implements OnApplicationBootstrap, OnApplicationShu
     return Number.isFinite(ms) ? Math.max(MIN_POLL_INTERVAL_MS, ms) : DEFAULT_POLL_INTERVAL_MS;
   }
 
-  /** Checks every source, then schedules the next round (rounds never overlap). */
-  private async pollLoop(interval: number): Promise<void> {
-    for (const source of this.sources.values()) {
+  /** Checks every source of one group, then schedules the next round (rounds never overlap). */
+  private async pollLoop(sources: Map<string, Source>, interval: number): Promise<void> {
+    for (const source of sources.values()) {
       if (this.stopped) return;
       try {
         await this.checkSource(source);
@@ -115,7 +138,12 @@ export class ListenerService implements OnApplicationBootstrap, OnApplicationShu
         this.log.warn(`Could not check ${source.label}: ${(e as Error).message}`);
       }
     }
-    if (!this.stopped) this.pollTimer = setTimeout(() => void this.pollLoop(interval), interval);
+    if (!this.stopped) {
+      this.pollTimers.set(
+        sources,
+        setTimeout(() => void this.pollLoop(sources, interval), interval),
+      );
+    }
   }
 
   /** Relays the posts added since the last check. The first check only notes where the channel is now. */
@@ -177,12 +205,12 @@ export class ListenerService implements OnApplicationBootstrap, OnApplicationShu
 
   async onApplicationShutdown() {
     this.stopped = true;
-    clearTimeout(this.pollTimer);
+    for (const timer of this.pollTimers.values()) clearTimeout(timer);
     await this.client?.disconnect();
   }
 
-  private async onPush(event: NewMessageEvent) {
-    const source = this.sources.get(String(event.chatId));
+  private async onPush(sources: Map<string, Source>, event: NewMessageEvent) {
+    const source = sources.get(String(event.chatId));
     if (source) await this.handlePush(source, event.message);
   }
 
@@ -195,7 +223,7 @@ export class ListenerService implements OnApplicationBootstrap, OnApplicationShu
 
   private async relayMessage(source: Source, msg: Api.Message, via: 'push' | 'check') {
     try {
-      const result = await this.relay.handle({
+      const result = await (source.relay ?? this.relay).handle({
         source: source.label,
         text: msg.message ?? '',
         extraUrls: ListenerService.hiddenUrls(msg),

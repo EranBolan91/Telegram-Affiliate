@@ -1,4 +1,4 @@
-import { Injectable, OnModuleInit } from '@nestjs/common';
+import { Injectable, OnModuleInit, Optional } from '@nestjs/common';
 import { promises as fs } from 'fs';
 import { dirname } from 'path';
 
@@ -10,8 +10,9 @@ import { dirname } from 'path';
 export class SeenStore implements OnModuleInit {
   private seen = new Map<string, number>();
   private writing: Promise<void> = Promise.resolve();
-  private readonly file = process.env.SEEN_FILE ?? 'data/seen.json';
   private readonly ttlMs = Number(process.env.REPOST_AFTER_HOURS ?? 72) * 3600_000;
+
+  constructor(@Optional() private readonly file: string = process.env.SEEN_FILE ?? 'data/seen.json') {}
 
   async onModuleInit() {
     try {
