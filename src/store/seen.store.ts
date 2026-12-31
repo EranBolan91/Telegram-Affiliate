@@ -1,4 +1,4 @@
-import { Injectable, OnModuleInit } from '@nestjs/common';
+import { Injectable, OnModuleInit, Optional } from '@nestjs/common';
 import { promises as fs } from 'fs';
 import { dirname } from 'path';
 
@@ -9,8 +9,10 @@ import { dirname } from 'path';
 @Injectable()
 export class SeenStore implements OnModuleInit {
   private seen = new Map<string, number>();
-  private readonly file = process.env.SEEN_FILE ?? 'data/seen.json';
+  private writing: Promise<void> = Promise.resolve();
   private readonly ttlMs = Number(process.env.REPOST_AFTER_HOURS ?? 72) * 3600_000;
+
+  constructor(@Optional() private readonly file: string = process.env.SEEN_FILE ?? 'data/seen.json') {}
 
   async onModuleInit() {
     try {
@@ -29,7 +31,18 @@ export class SeenStore implements OnModuleInit {
   async mark(key: string, now = Date.now()) {
     this.seen.set(key, now);
     for (const [k, t] of this.seen) if (now - t > this.ttlMs) this.seen.delete(k);
-    await fs.mkdir(dirname(this.file), { recursive: true });
-    await fs.writeFile(this.file, JSON.stringify(Object.fromEntries(this.seen)));
+    await this.persist();
+  }
+
+  /** Writes one at a time (tmp file + rename), so a crash or concurrent marks can't corrupt the file. */
+  private persist(): Promise<void> {
+    const write = async () => {
+      await fs.mkdir(dirname(this.file), { recursive: true });
+      const tmp = `${this.file}.tmp`;
+      await fs.writeFile(tmp, JSON.stringify(Object.fromEntries(this.seen)));
+      await fs.rename(tmp, this.file);
+    };
+    this.writing = this.writing.then(write, write);
+    return this.writing;
   }
 }

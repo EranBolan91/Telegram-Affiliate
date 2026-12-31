@@ -1,4 +1,6 @@
 import { Logger } from '@nestjs/common';
+import bigInt from 'big-integer';
+import { Api } from 'telegram';
 import { ListenerService, Source } from './listener.service';
 
 describe('ListenerService.parseSource', () => {
@@ -79,6 +81,34 @@ describe('ListenerService channel check', () => {
     t.handle.mockRejectedValueOnce(new Error('bad post'));
     await t.service.checkSource(t.source);
     expect(t.relayed()).toEqual(['post 2', 'post 3']);
+  });
+
+  it('watches each group separately, and a failing extra group does not stop the main one', async () => {
+    const main = { handle: jest.fn().mockResolvedValue('posted') };
+    const italy = { handle: jest.fn().mockRejectedValue(new Error('Italy is down')) };
+    const service = new ListenerService({ get: () => undefined } as never, main as never);
+    const ids: Record<string, number> = { shared: 11, onlyItaly: 12 };
+    const handlers: ((e: unknown) => void)[] = [];
+    const client = {
+      invoke: jest.fn(),
+      getEntity: async (name: string) => new Api.Channel({ id: bigInt(ids[name]), title: name } as never),
+      getMessages: async () => [msg(1)],
+      addEventHandler: (fn: (e: unknown) => void, filter: { chats: string[] }) =>
+        handlers.push((e) => filter.chats.includes(String((e as { chatId: string }).chatId)) && fn(e)),
+      disconnect: jest.fn(),
+    };
+    jest.spyOn(Logger.prototype, 'log').mockImplementation();
+    const watch = (channels: string[], relay: unknown, name?: string) =>
+      (service as never as { watch: (...a: unknown[]) => Promise<void> }).watch(client, channels, relay, name);
+    await watch(['shared'], main);
+    await watch(['shared', 'onlyItaly'], italy, 'Italy');
+
+    for (const h of handlers) h({ chatId: '-10011', message: msg(2) });
+    for (const h of handlers) h({ chatId: '-10012', message: msg(3) });
+    await new Promise((r) => setImmediate(r));
+    await service.onApplicationShutdown();
+    expect(main.handle.mock.calls.map(([p]) => p.text)).toEqual(['post 2']);
+    expect(italy.handle.mock.calls.map(([p]) => p.text)).toEqual(['post 2', 'post 3']);
   });
 
   it('reads the interval setting safely', () => {

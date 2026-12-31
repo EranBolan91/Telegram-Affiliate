@@ -5,6 +5,8 @@ export interface OutgoingPost {
   caption: string; // plain text, links are added below it
   links: { label: string; url: string }[];
   disclosure?: string;
+  /** Shown above the caption, for countries where the ad label must come first. */
+  adLabel?: string;
   photo?: Buffer;
 }
 
@@ -19,6 +21,7 @@ class SendError extends Error {
     message: string,
     readonly retryable: boolean,
     readonly retryAfterMs?: number,
+    readonly status?: number,
   ) {
     super(message);
   }
@@ -35,7 +38,7 @@ class SendError extends Error {
  */
 @Injectable()
 export class PublisherService {
-  private readonly log = new Logger(PublisherService.name);
+  private readonly log: Logger;
   private readonly api: string;
   private readonly chat: string;
   private readonly dryRun: boolean;
@@ -49,18 +52,23 @@ export class PublisherService {
   sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
   constructor(config: ConfigService) {
+    const group = config.get<string>('GROUP_NAME');
+    this.log = new Logger(group ? `${PublisherService.name} ${group}` : PublisherService.name);
     this.api = `https://api.telegram.org/bot${config.get<string>('BOT_TOKEN') ?? ''}`;
     this.chat = config.get<string>('TARGET_CHAT') ?? '';
     this.dryRun = (config.get<string>('DRY_RUN') ?? 'true').toLowerCase() === 'true';
     this.intervalMs = Number(config.get<string>('POST_INTERVAL_MS') ?? 3000);
     this.maxAttempts = Math.max(1, Number(config.get<string>('PUBLISH_MAX_ATTEMPTS') ?? 5));
+    if (!this.dryRun && (!config.get<string>('BOT_TOKEN') || !this.chat)) {
+      throw new Error('BOT_TOKEN and TARGET_CHAT are required when DRY_RUN=false.');
+    }
   }
 
   static escape(s: string): string {
     return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   }
 
-  /** Builds the HTML body; trims the caption so the links and disclosure always fit. */
+  /** Builds the HTML body; trims the caption so the label, links and disclosure always fit. */
   static render(post: OutgoingPost, limit: number): string {
     const tail = [
       ...post.links.map((l) => `👉 <a href="${PublisherService.escape(l.url)}">${PublisherService.escape(l.label)}</a>`),
@@ -71,11 +79,13 @@ export class PublisherService {
 
     // Visible-length budget (Telegram counts the text without HTML tags).
     const tailVisible = tail.replace(/<[^>]+>/g, '').length;
-    const budget = Math.max(0, limit - tailVisible - 4);
+    const labelVisible = post.adLabel ? post.adLabel.length + 2 : 0;
+    const budget = Math.max(0, limit - tailVisible - labelVisible - 4);
     let caption = post.caption;
     if (caption.length > budget) caption = caption.slice(0, Math.max(0, budget - 1)).trimEnd() + '…';
 
-    return [PublisherService.escape(caption), tail].filter(Boolean).join('\n\n');
+    const label = post.adLabel ? `<b>${PublisherService.escape(post.adLabel)}</b>` : '';
+    return [label, PublisherService.escape(caption), tail].filter(Boolean).join('\n\n');
   }
 
   publish(post: OutgoingPost): Promise<void> {
@@ -87,9 +97,20 @@ export class PublisherService {
       return Promise.resolve();
     }
 
-    const job = this.queue.then(() => this.sendWithRetry(html, post.photo));
+    const job = this.queue.then(() => this.sendPost(post, html));
     this.queue = job.catch(() => undefined); // one failed post must not stop the queue
     return job;
+  }
+
+  /** A photo Telegram rejects should not lose the deal: it is posted as text instead. */
+  private async sendPost(post: OutgoingPost, html: string): Promise<void> {
+    try {
+      await this.sendWithRetry(html, post.photo);
+    } catch (e) {
+      if (!post.photo || !(e instanceof SendError) || e.status !== 400) throw e;
+      this.log.warn(`Photo rejected (${e.message}), posting as text`);
+      await this.sendWithRetry(PublisherService.render(post, MESSAGE_LIMIT));
+    }
   }
 
   private async sendWithRetry(html: string, photo?: Buffer): Promise<void> {
@@ -138,6 +159,6 @@ export class PublisherService {
     const message = `Telegram error: ${body?.description ?? `HTTP ${res.status}`}`;
     const retryAfter = body?.parameters?.retry_after;
     if (res.status === 429) throw new SendError(message, true, retryAfter ? retryAfter * 1000 : undefined);
-    throw new SendError(message, res.status >= 500);
+    throw new SendError(message, res.status >= 500, undefined, res.status);
   }
 }

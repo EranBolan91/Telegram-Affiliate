@@ -7,6 +7,7 @@
     "start": "node -r dotenv/config dist/main.js",
     "start:dev": "ts-node -r dotenv/config src/main.ts",
     "login": "ts-node src/scripts/login.ts",
+    "login:prod": "node dist/scripts/login.js",
     "test": "jest"
   },
   "dependencies": {
@@ -28,5 +29,8 @@
     "ts-jest": "^29.4.15",
     "ts-node": "^10.9.2",
     "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }
