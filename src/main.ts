@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { Logger } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
 
@@ -10,4 +11,8 @@ async function bootstrap() {
   app.enableShutdownHooks();
 }
 
-void bootstrap();
+// Exit with an error instead of idling, so Docker/pm2 shows the failure and restarts.
+bootstrap().catch((e: Error) => {
+  new Logger('Bootstrap').error(e.message);
+  process.exit(1);
+});

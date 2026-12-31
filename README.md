@@ -35,6 +35,19 @@ RelayService
    ```
 5. כשהלוג נראה טוב: `DRY_RUN=false`, ואז `npm run build && npm start`.
 
+אם חסרה הגדרה או שההתחברות לטלגרם נכשלה, השירות כותב שגיאה ויוצא (קוד 1) במקום לרוץ בלי לעשות כלום.
+
+### הרצה ב-Docker
+
+```bash
+cp .env.example .env                                 # למלא כמו למעלה
+docker compose run --rm relay npm run login:prod     # פעם אחת, להדביק את TG_SESSION ב-.env
+docker compose up -d --build
+docker compose logs -f
+```
+
+`data/` נשמרת בתיקייה המקומית, כך שהזיכרון של מה שכבר פורסם שורד הפעלה מחדש.
+
 `TARGET_CHAT`: לערוץ/קבוצה ציבוריים `@username`; לפרטיים המזהה המספרי (`-100...`) – אפשר לקבל אותו אם מעבירים הודעה מהקבוצה ל-@userinfobot.
 
 ## בדיקות

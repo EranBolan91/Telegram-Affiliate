@@ -19,6 +19,7 @@ class SendError extends Error {
     message: string,
     readonly retryable: boolean,
     readonly retryAfterMs?: number,
+    readonly status?: number,
   ) {
     super(message);
   }
@@ -54,6 +55,9 @@ export class PublisherService {
     this.dryRun = (config.get<string>('DRY_RUN') ?? 'true').toLowerCase() === 'true';
     this.intervalMs = Number(config.get<string>('POST_INTERVAL_MS') ?? 3000);
     this.maxAttempts = Math.max(1, Number(config.get<string>('PUBLISH_MAX_ATTEMPTS') ?? 5));
+    if (!this.dryRun && (!config.get<string>('BOT_TOKEN') || !this.chat)) {
+      throw new Error('BOT_TOKEN and TARGET_CHAT are required when DRY_RUN=false.');
+    }
   }
 
   static escape(s: string): string {
@@ -87,9 +91,20 @@ export class PublisherService {
       return Promise.resolve();
     }
 
-    const job = this.queue.then(() => this.sendWithRetry(html, post.photo));
+    const job = this.queue.then(() => this.sendPost(post, html));
     this.queue = job.catch(() => undefined); // one failed post must not stop the queue
     return job;
+  }
+
+  /** A photo Telegram rejects should not lose the deal: it is posted as text instead. */
+  private async sendPost(post: OutgoingPost, html: string): Promise<void> {
+    try {
+      await this.sendWithRetry(html, post.photo);
+    } catch (e) {
+      if (!post.photo || !(e instanceof SendError) || e.status !== 400) throw e;
+      this.log.warn(`Photo rejected (${e.message}), posting as text`);
+      await this.sendWithRetry(PublisherService.render(post, MESSAGE_LIMIT));
+    }
   }
 
   private async sendWithRetry(html: string, photo?: Buffer): Promise<void> {
@@ -138,6 +153,6 @@ export class PublisherService {
     const message = `Telegram error: ${body?.description ?? `HTTP ${res.status}`}`;
     const retryAfter = body?.parameters?.retry_after;
     if (res.status === 429) throw new SendError(message, true, retryAfter ? retryAfter * 1000 : undefined);
-    throw new SendError(message, res.status >= 500);
+    throw new SendError(message, res.status >= 500, undefined, res.status);
   }
 }

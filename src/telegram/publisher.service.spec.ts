@@ -52,6 +52,21 @@ describe('PublisherService queue', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it('posts the deal as text when Telegram rejects the photo', async () => {
+    const { svc, fetchMock } = setup();
+    fetchMock
+      .mockResolvedValueOnce(reply(400, { ok: false, description: 'Bad Request: IMAGE_PROCESS_FAILED' }))
+      .mockResolvedValueOnce(reply(200, { ok: true }));
+    await svc.publish({ ...post, photo: Buffer.from('x') });
+    expect(fetchMock.mock.calls.map(([url]) => String(url).split('/').pop())).toEqual(['sendPhoto', 'sendMessage']);
+  });
+
+  it('refuses to start live without a bot token or target chat', () => {
+    expect(() => setup({ TARGET_CHAT: '' })).toThrow('TARGET_CHAT');
+    expect(() => setup({ BOT_TOKEN: '' })).toThrow('BOT_TOKEN');
+    expect(() => setup({ TARGET_CHAT: '', DRY_RUN: 'true' })).not.toThrow();
+  });
+
   it('sends one post at a time, spaced by POST_INTERVAL_MS, and survives a failed post', async () => {
     const { svc, sleeps, fetchMock } = setup();
     let active = 0;

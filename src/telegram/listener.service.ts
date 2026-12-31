@@ -51,20 +51,17 @@ export class ListenerService implements OnApplicationBootstrap, OnApplicationShu
       .filter(Boolean);
 
     if (!apiId || !apiHash || !session) {
-      this.log.error('TG_API_ID, TG_API_HASH and TG_SESSION are required. Run `npm run login` first.');
-      return;
+      throw new Error('TG_API_ID, TG_API_HASH and TG_SESSION are required. Run `npm run login` first.');
     }
     if (channels.length === 0) {
-      this.log.error('SOURCE_CHANNELS is empty.');
-      return;
+      throw new Error('SOURCE_CHANNELS is empty.');
     }
 
     this.client = new TelegramClient(new StringSession(session), apiId, apiHash, { connectionRetries: 10 });
     this.client.setLogLevel('warn' as never);
     await this.client.connect();
     if (!(await this.client.checkAuthorization())) {
-      this.log.error('Telegram session is not authorized. Run `npm run login` again.');
-      return;
+      throw new Error('Telegram session is not authorized. Run `npm run login` again.');
     }
 
     // Telegram only pushes updates for channels the account has joined.
@@ -84,8 +81,7 @@ export class ListenerService implements OnApplicationBootstrap, OnApplicationShu
       }
     }
     if (chats.length === 0) {
-      this.log.error('None of SOURCE_CHANNELS could be added.');
-      return;
+      throw new Error('None of SOURCE_CHANNELS could be added.');
     }
 
     for (const chat of chats) {
