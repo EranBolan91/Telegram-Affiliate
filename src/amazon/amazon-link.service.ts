@@ -4,6 +4,9 @@ import { ConfigService } from '@nestjs/config';
 /** Short-link hosts that redirect to an Amazon product page. */
 const SHORT_HOSTS = ['link.amazon', 'amzn.to', 'amzn.eu', 'amzn.asia', 'a.co', 'amzlink.to'];
 
+/** Deal sites whose posts link to their own page, which holds the store links. */
+const DEAL_PAGE_HOSTS = ['buywithus.org'];
+
 /** Finds http(s) URLs in free text. */
 const URL_RE = /https?:\/\/[^\s<>()"']+/gi;
 
@@ -44,6 +47,26 @@ export class AmazonLinkService {
   isShortLink(url: string): boolean {
     const host = this.host(url);
     return !!host && SHORT_HOSTS.includes(host);
+  }
+
+  /** A single deal's page, e.g. https://www.buywithus.org/104415/ (not the site's other pages). */
+  isDealPage(url: string): boolean {
+    const host = this.host(url);
+    return !!host && DEAL_PAGE_HOSTS.includes(host) && /^\/\d+\/?$/.test(new URL(url).pathname);
+  }
+
+  /** The Amazon links (full or short) on a deal page, in page order. */
+  async dealPageLinks(url: string): Promise<string[]> {
+    const res = await fetch(url, {
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const html = await res.text();
+    const hrefs = [...html.matchAll(/\bhref\s*=\s*["'](https?:\/\/[^"']+)["']/gi)].map((m) =>
+      m[1].replace(/&(?:amp|#0*38);/gi, '&'),
+    );
+    return [...new Set(hrefs)].filter((u) => this.isShortLink(u) || (this.amazonDomain(u) && this.asin(u)));
   }
 
   /** Returns the store domain (amazon.com, amazon.co.uk, ...) or null if not Amazon. */
@@ -95,8 +118,21 @@ export class AmazonLinkService {
 
   /** Expands (if needed) and converts every Amazon link in the text, one per product. */
   async convertAll(text: string): Promise<ConvertedLink[]> {
+    const urls: string[] = [];
+    for (const url of this.extractUrls(text)) {
+      if (!this.isDealPage(url)) {
+        urls.push(url);
+        continue;
+      }
+      try {
+        urls.push(...(await this.dealPageLinks(url)));
+      } catch (e) {
+        this.log.warn(`Could not read ${url}: ${(e as Error).message}`);
+      }
+    }
+
     const out: ConvertedLink[] = [];
-    for (const raw of this.extractUrls(text)) {
+    for (const raw of new Set(urls)) {
       let url = raw;
       if (this.isShortLink(raw)) {
         try {
